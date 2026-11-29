@@ -1,5 +1,8 @@
 """Reserve stop-specific station slots and seal complete allocations."""
+from math import ceil
+
 from core.errors import DomainError
+from domain import shared_reserves
 from domain.calendars import day, stop
 from domain.forecasts import estimate
 from domain.stations import station
@@ -9,7 +12,9 @@ def plan(conn, plan_id, *, lock=False):
     clause = " FOR UPDATE OF p" if lock else ""
     result = conn.execute(
         """
-        SELECT p.*, (e.result->>'recommended_sleeves')::int AS recommended_sleeves
+        SELECT p.*,
+               (e.result->>'recommended_sleeves')::int AS recommended_sleeves,
+               (e.result->>'predicted_sleeves')::numeric AS predicted_sleeves
         FROM quota_plans p JOIN wash_estimates e ON p.estimate_id=e.id WHERE p.id=%s
         """ + clause,
         (plan_id,),
@@ -31,8 +36,18 @@ def preview(conn, plan_id):
         """,
         (plan_id,),
     ).fetchall()
-    unassigned = selected["recommended_sleeves"] - sum(row["sleeves"] for row in allocations)
-    return {"plan": selected, "allocations": allocations, "unassigned_sleeves": unassigned}
+    unassigned = selected["required_sleeves"] - sum(row["sleeves"] for row in allocations)
+    agreement = shared_reserves.signed_agreement(conn, selected["stop_id"], selected["target_on"])
+    return {
+        "plan": selected,
+        "allocations": allocations,
+        "unassigned_sleeves": unassigned,
+        "shared_reserve": None if agreement is None else {
+            "agreement_id": agreement["id"],
+            "reserve_sleeves": agreement["reserve_sleeves"],
+            "reserved_minutes": agreement["reserved_minutes"],
+        },
+    }
 
 
 def pending_day(conn, stop_id, target_on):
@@ -46,12 +61,19 @@ def open_plan(conn, estimate_id, user_id):
         raise DomainError(409, "Wait for the workload estimate to complete")
     stop(conn, forecast["stop_id"], lock=True)
     pending_day(conn, forecast["stop_id"], forecast["target_on"])
+    agreement = shared_reserves.signed_agreement(conn, forecast["stop_id"], forecast["target_on"])
+    if agreement is None:
+        required_sleeves = forecast["result"]["recommended_sleeves"]
+    else:
+        # A signed shared reserve covers the model reserve, so the stations only
+        # schedule the rounded forecast workload.
+        required_sleeves = ceil(float(forecast["result"]["predicted_sleeves"]))
     created = conn.execute(
         """
-        INSERT INTO quota_plans (estimate_id,stop_id,target_on,created_by)
-        VALUES (%s,%s,%s,%s) RETURNING id
+        INSERT INTO quota_plans (estimate_id,stop_id,target_on,required_sleeves,created_by)
+        VALUES (%s,%s,%s,%s,%s) RETURNING id
         """,
-        (estimate_id, forecast["stop_id"], forecast["target_on"], user_id),
+        (estimate_id, forecast["stop_id"], forecast["target_on"], required_sleeves, user_id),
     ).fetchone()
     return preview(conn, created["id"])
 
@@ -69,8 +91,8 @@ def put_quota(conn, plan_id, station_id, sleeves):
         "SELECT coalesce(sum(sleeves),0) AS count FROM station_quotas WHERE plan_id=%s AND station_id<>%s",
         (plan_id, station_id),
     ).fetchone()["count"]
-    if others + sleeves > selected["recommended_sleeves"]:
-        raise DomainError(409, "Station allocations exceed this day's forecast plus reserve")
+    if others + sleeves > selected["required_sleeves"]:
+        raise DomainError(409, "Station allocations exceed this day's scheduled workload")
     if sleeves:
         conn.execute(
             """
